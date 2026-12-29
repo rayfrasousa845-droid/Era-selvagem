@@ -134,6 +134,13 @@ fn barra(y: f32, nome: &str, valor: f32, cor: Color) {
     draw_text(&format!("{nome} {valor:.0}"), 18.0, y + 13.0, 18.0, WHITE);
 }
 
+fn botao(centro: Vec2, raio: f32, nome: &str) {
+    draw_circle(centro.x, centro.y, raio, Color::new(0.0, 0.0, 0.0, 0.4));
+    draw_circle_lines(centro.x, centro.y, raio, 2.0, WHITE);
+    let largura = measure_text(nome, None, 18, 1.0).width;
+    draw_text(nome, centro.x - largura / 2.0, centro.y + 6.0, 18.0, WHITE);
+}
+
 #[macroquad::main("Era Selvagem")]
 async fn main() {
     let terreno = criar_terreno();
@@ -142,8 +149,60 @@ async fn main() {
     let mut giro: f32 = std::f32::consts::PI; // olhando para o centro da ilha
     let mut mouse_antes = mouse_position().0;
 
+    // toque: dedo do joystick e dedo que gira a câmera
+    simulate_mouse_with_touch(false);
+    let mut joy: Option<u64> = None;
+    let mut olhar: Option<(u64, f32)> = None;
+    let mut alavanca = Vec2::ZERO;
+
     loop {
         let dt = get_frame_time().min(0.05);
+        let (larg, alt) = (screen_width(), screen_height());
+        let raio = (larg.min(alt) * 0.14).clamp(40.0, 80.0);
+        let br = raio * 0.75;
+        let centro = vec2(raio + 24.0, alt - raio - 30.0);
+        let b_usar = vec2(larg - br - 20.0, alt - br - 30.0);
+        let b_pular = vec2(larg - br - 20.0, alt - br * 3.0 - 46.0);
+        let mut usar = is_key_pressed(KeyCode::E);
+        let mut pular = is_key_pressed(KeyCode::Space);
+
+        for t in touches() {
+            match t.phase {
+                TouchPhase::Started => {
+                    if t.position.distance(centro) < raio * 1.8 {
+                        joy = Some(t.id);
+                    } else if t.position.distance(b_usar) < br * 1.3 {
+                        usar = true;
+                    } else if t.position.distance(b_pular) < br * 1.3 {
+                        pular = true;
+                    } else {
+                        olhar = Some((t.id, t.position.x));
+                    }
+                }
+                TouchPhase::Moved | TouchPhase::Stationary => {
+                    if let Some((id, x)) = olhar {
+                        if id == t.id {
+                            giro -= (t.position.x - x) * 0.008;
+                            olhar = Some((id, t.position.x));
+                        }
+                    }
+                }
+                TouchPhase::Ended | TouchPhase::Cancelled => {
+                    if joy == Some(t.id) {
+                        joy = None;
+                    }
+                    if matches!(olhar, Some((id, _)) if id == t.id) {
+                        olhar = None;
+                    }
+                }
+            }
+            if joy == Some(t.id) {
+                alavanca = ((t.position - centro) / raio).clamp_length_max(1.0);
+            }
+        }
+        if joy.is_none() {
+            alavanca = Vec2::ZERO;
+        }
 
         // câmera: arraste com o mouse ou use as setas
         let mouse_x = mouse_position().0;
@@ -161,13 +220,14 @@ async fn main() {
         let direita = vec3(-giro.cos(), 0.0, giro.sin());
 
         if j.vida > 0.0 {
-            let mut mov = Vec3::ZERO;
+            let mut mov = frente * -alavanca.y + direita * alavanca.x;
             if is_key_down(KeyCode::W) { mov += frente; }
             if is_key_down(KeyCode::S) { mov -= frente; }
             if is_key_down(KeyCode::D) { mov += direita; }
             if is_key_down(KeyCode::A) { mov -= direita; }
-            let andando = mov.length_squared() > 0.0;
-            let correndo = andando && is_key_down(KeyCode::LeftShift) && j.estamina > 3.0;
+            let andando = mov.length() > 0.15;
+            let quer_correr = is_key_down(KeyCode::LeftShift) || alavanca.length() > 0.95;
+            let correndo = andando && quer_correr && j.estamina > 3.0;
 
             let mut vel = 4.1;
             if correndo {
@@ -181,7 +241,7 @@ async fn main() {
 
             let chao = altura(j.pos.x, j.pos.z).max(-0.9);
             let no_chao = j.pos.y <= chao + 0.15 && j.vy <= 0.0;
-            if no_chao && is_key_pressed(KeyCode::Space) && j.estamina > 8.0 {
+            if no_chao && pular && j.estamina > 8.0 {
                 j.vy = 6.2;
                 j.estamina -= 8.0;
                 j.espera = 1.0;
@@ -204,18 +264,19 @@ async fn main() {
             if j.fome <= 0.0 || j.sede <= 0.0 {
                 j.vida = (j.vida - dt).max(0.0);
             }
-            // beber: E dentro da água rasa
-            if is_key_pressed(KeyCode::E) && chao < 0.0 {
+            // beber: usar dentro da água rasa
+            if usar && chao < 0.0 {
                 j.sede = (j.sede + 20.0).min(100.0);
             }
-        } else if is_key_pressed(KeyCode::R) {
+        } else if usar || is_key_pressed(KeyCode::R) {
             j = Jogador::novo();
+            usar = false;
         }
 
         // recurso mais próximo
         let perto = recursos.iter().position(|r| r.restante > 0 && r.pos.distance(j.pos) < 2.5);
         if let Some(i) = perto {
-            if is_key_pressed(KeyCode::E) && j.vida > 0.0 {
+            if usar && j.vida > 0.0 {
                 let r = &mut recursos[i];
                 r.restante -= 1;
                 if r.arbusto {
@@ -261,18 +322,21 @@ async fn main() {
         barra(52.0, "Sede", j.sede, BLUE);
         barra(72.0, "Estamina", j.estamina, DARKGREEN);
         draw_text(&format!("Madeira: {}", j.madeira), 12.0, 110.0, 24.0, WHITE);
-        draw_text(
-            "WASD andar | Shift correr | Espaço pular | E usar/beber | arraste para girar",
-            12.0,
-            screen_height() - 12.0,
-            20.0,
-            WHITE,
-        );
+
+        // controles na tela
+        draw_circle(centro.x, centro.y, raio, Color::new(0.0, 0.0, 0.0, 0.3));
+        draw_circle_lines(centro.x, centro.y, raio, 2.0, WHITE);
+        let pino = centro + alavanca * raio;
+        draw_circle(pino.x, pino.y, raio * 0.4, Color::new(1.0, 1.0, 1.0, 0.7));
+        botao(b_usar, br, "USAR");
+        botao(b_pular, br, "PULAR");
+
         if perto.is_some() {
-            draw_text("E: coletar", screen_width() / 2.0 - 50.0, screen_height() / 2.0 + 90.0, 28.0, WHITE);
+            draw_text("USAR: coletar", larg / 2.0 - 75.0, alt / 2.0 + 80.0, 28.0, WHITE);
         }
         if j.vida <= 0.0 {
-            draw_text("Você morreu. R para renascer", screen_width() / 2.0 - 180.0, screen_height() / 2.0, 34.0, WHITE);
+            draw_text("Você morreu", larg / 2.0 - 75.0, alt / 2.0 - 20.0, 32.0, WHITE);
+            draw_text("Toque em USAR", larg / 2.0 - 85.0, alt / 2.0 + 16.0, 28.0, WHITE);
         }
 
         next_frame().await
